@@ -132,7 +132,52 @@ def parse_meta_invoice(pdf_bytes: bytes, source_file: str) -> List[Dict]:
                 "Description": description,
                 "Amount": clean_currency(amount_str),
             })
+def merge_common_rows(records: List[Dict]) -> List[Dict]:
+  """Merges rows with the same Invoice Number and Description by summing Amount.
 
+  Keeps IGST and Invoice Total on the first row of each Invoice Number so
+  summing columns in Excel does not double-count invoice-level tax or totals.
+  """
+  if not records:
+    return []
+
+  df = pd.DataFrame(records)
+
+  # Combine source files if the same invoice/description appears across multiple files
+  grouped = df.groupby(
+      ["Vendor Name", "Invoice Number", "Invoice Date", "Billing Period", "Description"],
+      as_index=False,
+      sort=False,
+  ).agg({
+      "Amount": "sum",
+      "IGST": "first",
+      "Invoice Total": "first",
+      "Source File": lambda s: ", ".join(sorted(set(s.dropna()))),
+  })
+
+  # Deduplicate invoice-level IGST and Invoice Total across rows of the same Invoice Number
+  seen_invoices = set()
+  for idx, row in grouped.iterrows():
+    inv_no = row["Invoice Number"]
+    if inv_no and inv_no in seen_invoices:
+      grouped.at[idx, "IGST"] = 0.0
+      grouped.at[idx, "Invoice Total"] = 0.0
+    elif inv_no:
+      seen_invoices.add(inv_no)
+
+  # Restore expected column order
+  ordered_cols = [
+      "Vendor Name",
+      "Invoice Number",
+      "Invoice Date",
+      "Billing Period",
+      "Description",
+      "Amount",
+      "IGST",
+      "Invoice Total",
+      "Source File",
+  ]
+  return grouped[ordered_cols].to_dict(orient="records")
     # Fallback regex if pdfplumber table detection misses lines
     if not line_items:
       fallback_pattern = re.findall(
