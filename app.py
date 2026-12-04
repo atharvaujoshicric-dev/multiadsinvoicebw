@@ -15,9 +15,31 @@ st.set_page_config(page_title="Meta Invoice Extractor", layout="wide")
 st.title("Meta / Facebook India Tax Invoice Extractor")
 st.markdown(
     "Upload a `.zip` file containing nested `.zip` archives, folders, or"
-    " individual Meta Tax Invoice PDFs to extract line-item billing details into"
-    " Excel with common invoice fields merged per invoice."
+    " individual Meta Tax Invoice PDFs to extract line-item billing details"
+    " into Excel with merged invoice-level cells."
 )
+
+MERGED_COLUMNS = [
+    "Vendor Name",
+    "Invoice Number",
+    "Invoice Date",
+    "Billing Period",
+    "IGST",
+    "Invoice Total",
+    "Source File",
+]
+
+FINAL_COLUMNS = [
+    "Vendor Name",
+    "Invoice Number",
+    "Invoice Date",
+    "Billing Period",
+    "Description",
+    "Amount",
+    "IGST",
+    "Invoice Total",
+    "Source File",
+]
 
 
 def extract_pdfs_from_zip(
@@ -139,6 +161,7 @@ def parse_meta_invoice(pdf_bytes: bytes, source_file: str) -> List[Dict]:
             "Amount": clean_currency(amt),
         })
 
+    # Build final records (one row per line item)
     if line_items:
       for item in line_items:
         rows_output.append({
@@ -169,16 +192,14 @@ def parse_meta_invoice(pdf_bytes: bytes, source_file: str) -> List[Dict]:
 
 
 def generate_excel_bytes(df: pd.DataFrame) -> bytes:
-  """Exports the DataFrame to Excel and vertically merges common columns
-
-  for rows sharing the same Invoice Number.
-  """
+  """Exports the DataFrame to Excel and merges common columns across rows sharing the same Invoice Number."""
+  df = df[FINAL_COLUMNS].copy()
   output = io.BytesIO()
+
   with pd.ExcelWriter(output, engine="openpyxl") as writer:
     df.to_excel(writer, index=False, sheet_name="Extracted Invoices")
     ws = writer.sheets["Extracted Invoices"]
 
-    # Header styling
     header_fill = PatternFill(
         start_color="1F4E78", end_color="1F4E78", fill_type="solid"
     )
@@ -193,78 +214,66 @@ def generate_excel_bytes(df: pd.DataFrame) -> bytes:
 
     # Map column names to Excel column indices (1-based)
     col_name_to_idx = {
-        ws.cell(row=1, column=c).value: c for c in range(1, ws.max_column + 1)
+        cell.value: idx + 1 for idx, cell in enumerate(ws[1]) if cell.value
     }
 
     # Format currency columns
-    for curr_col in ["Amount", "IGST", "Invoice Total"]:
-      c_idx = col_name_to_idx.get(curr_col)
+    currency_cols = ["Amount", "IGST", "Invoice Total"]
+    for col_name in currency_cols:
+      c_idx = col_name_to_idx.get(col_name)
       if c_idx:
         for r_idx in range(2, ws.max_row + 1):
           ws.cell(row=r_idx, column=c_idx).number_format = "#,##0.00"
 
-    # Find contiguous row blocks with the same Invoice Number
-    inv_col_idx = col_name_to_idx.get("Invoice Number")
-    merge_targets = [
-        "Vendor Name",
-        "Invoice Number",
-        "Invoice Date",
-        "Billing Period",
-        "IGST",
-        "Invoice Total",
-    ]
-    merge_col_indices = [
-        col_name_to_idx[name] for name in merge_targets if name in col_name_to_idx
-    ]
+    # Find contiguous row ranges sharing the same Invoice Number
+    inv_col_idx = col_name_to_idx["Invoice Number"]
+    invoice_groups: List[Tuple[int, int]] = []
 
-    if inv_col_idx and ws.max_row >= 2:
+    if ws.max_row >= 2:
       start_row = 2
-      while start_row <= ws.max_row:
-        current_inv = str(ws.cell(row=start_row, column=inv_col_idx).value or "")
-        end_row = start_row
+      current_inv = ws.cell(row=2, column=inv_col_idx).value
 
-        # Group consecutive rows sharing the same Invoice Number
-        # (and non-empty invoice number)
-        if current_inv:
-          while end_row + 1 <= ws.max_row:
-            next_inv = str(
-                ws.cell(row=end_row + 1, column=inv_col_idx).value or ""
-            )
-            if next_inv == current_inv:
-              end_row += 1
-            else:
-              break
+      for r_idx in range(3, ws.max_row + 1):
+        val = ws.cell(row=r_idx, column=inv_col_idx).value
+        if val != current_inv:
+          invoice_groups.append((start_row, r_idx - 1))
+          start_row = r_idx
+          current_inv = val
+      invoice_groups.append((start_row, ws.max_row))
 
-        if end_row > start_row:
-          for m_idx in merge_col_indices:
-            # Keep top-left value, clear duplicate values below before merging
-            top_val = ws.cell(row=start_row, column=m_idx).value
-            for r in range(start_row + 1, end_row + 1):
-              ws.cell(row=r, column=m_idx).value = None
-            ws.cell(row=start_row, column=m_idx).value = top_val
+    # Merge common columns for each invoice group with >1 row
+    for start_row, end_row in invoice_groups:
+      if end_row > start_row:
+        for col_name in MERGED_COLUMNS:
+          c_idx = col_name_to_idx.get(col_name)
+          if not c_idx:
+            continue
 
-            ws.merge_cells(
-                start_row=start_row,
-                start_column=m_idx,
-                end_row=end_row,
-                end_column=m_idx,
-            )
-            merged_cell = ws.cell(row=start_row, column=m_idx)
-            merged_cell.alignment = Alignment(
-                vertical="center",
-                horizontal=(
-                    "right"
-                    if m_idx
-                    in [
-                        col_name_to_idx.get("IGST"),
-                        col_name_to_idx.get("Invoice Total"),
-                    ]
-                    else "left"
-                ),
-                wrap_text=True,
-            )
+          top_val = ws.cell(row=start_row, column=c_idx).value
+          # Clear duplicate values in subsequent rows before merging
+          for r_idx in range(start_row + 1, end_row + 1):
+            ws.cell(row=r_idx, column=c_idx).value = None
 
-        start_row = end_row + 1
+          ws.merge_cells(
+              start_row=start_row,
+              start_column=c_idx,
+              end_row=end_row,
+              end_column=c_idx,
+          )
+          merged_cell = ws.cell(row=start_row, column=c_idx)
+          merged_cell.value = top_val
+          merged_cell.alignment = Alignment(
+              horizontal="right" if col_name in currency_cols else "left",
+              vertical="center",
+              wrap_text=True,
+          )
+
+    # Align remaining non-merged cells vertically centered
+    for r_idx in range(2, ws.max_row + 1):
+      for c_idx in range(1, ws.max_column + 1):
+        cell = ws.cell(row=r_idx, column=c_idx)
+        if not cell.alignment or cell.alignment.vertical is None:
+          cell.alignment = Alignment(vertical="center", wrap_text=True)
 
     # Auto-fit column widths
     for col in ws.columns:
@@ -274,7 +283,7 @@ def generate_excel_bytes(df: pd.DataFrame) -> bytes:
         val = str(cell.value or "")
         if len(val) > max_len:
           max_len = len(val)
-      ws.column_dimensions[col_letter].width = min(max(max_len + 4, 14), 55)
+      ws.column_dimensions[col_letter].width = min(max_len + 4, 55)
 
     ws.freeze_panes = "A2"
 
@@ -316,14 +325,14 @@ if uploaded_files:
       progress_bar.progress((idx + 1) / len(all_pdfs))
 
     if extracted_records:
-      df = pd.DataFrame(extracted_records)
+      df = pd.DataFrame(extracted_records)[FINAL_COLUMNS]
 
-      # Sort by Invoice Number so identical invoices stay grouped together
+      # Sort by Invoice Number so identical invoice numbers stay grouped together
       df = df.sort_values(
-          by=["Invoice Number", "Description"], kind="mergesort"
+          by=["Invoice Number", "Source File"], kind="mergesort"
       ).reset_index(drop=True)
 
-      # Summary metrics without double-counting IGST or Invoice Total
+      # Display Summary Metrics
       col1, col2, col3 = st.columns(3)
       col1.metric("PDFs Processed", len(all_pdfs))
       col2.metric("Line Items Extracted", len(df))
@@ -333,15 +342,19 @@ if uploaded_files:
           f"₹{unique_invoices['Invoice Total'].sum():,.2f}",
       )
 
-      st.subheader("Extracted Data Preview (Unmerged Table)")
+      # Preview Table
+      st.subheader("Extracted Data Preview")
       st.dataframe(df, use_container_width=True)
 
+      # Excel Download Button
       excel_data = generate_excel_bytes(df)
       st.download_button(
           label="Download Excel Report (.xlsx)",
           data=excel_data,
           file_name="Meta_Invoices_Extracted.xlsx",
-          mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+          mime=(
+              "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+          ),
       )
 
     if errors:
