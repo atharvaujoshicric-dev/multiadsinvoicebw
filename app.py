@@ -14,7 +14,7 @@ st.set_page_config(page_title="Meta Invoice Extractor", layout="wide")
 st.title("Meta / Facebook India Tax Invoice Extractor")
 st.markdown(
     "Upload a `.zip` file containing nested `.zip` archives, folders, or individual Meta Tax Invoice PDFs "
-    "to extract line-item billing details into Excel."
+    "to extract and merge invoice data by Invoice Number into Excel."
 )
 
 
@@ -28,7 +28,6 @@ def extract_pdfs_from_zip(
   pdf_files = []
   with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
     for info in zf.infolist():
-      # Skip directories and macOS hidden resource fork files
       if info.is_dir() or "__MACOSX" in info.filename:
         continue
 
@@ -95,14 +94,10 @@ def parse_meta_invoice(pdf_bytes: bytes, source_file: str) -> List[Dict]:
     )
 
     # 5. Extract IGST & Invoice Total
-    igst_match = re.search(
-        r"IGST\s*@\s*\d+%:\s*([\d,]+\.\d{2})", full_text
-    )
+    igst_match = re.search(r"IGST\s*@\s*\d+%:\s*([\d,]+\.\d{2})", full_text)
     igst_amount = clean_currency(igst_match.group(1)) if igst_match else 0.0
 
-    total_match = re.search(
-        r"Invoice Total:\s*([\d,]+\.\d{2})", full_text
-    )
+    total_match = re.search(r"Invoice Total:\s*([\d,]+\.\d{2})", full_text)
     invoice_total = (
         clean_currency(total_match.group(1)) if total_match else 0.0
     )
@@ -117,9 +112,7 @@ def parse_meta_invoice(pdf_bytes: bytes, source_file: str) -> List[Dict]:
             cell.replace("\n", " ").strip() if cell else "" for cell in row
         ]
 
-        # Match rows starting with a numeric Line# (e.g., '1', '2', ...)
         if cleaned_row[0].isdigit():
-          # Description is typically index 1; Total/Amount is the last non-empty column
           description = cleaned_row[1] if len(cleaned_row) > 1 else ""
           amount_str = ""
           for cell in reversed(cleaned_row[2:]):
@@ -132,52 +125,7 @@ def parse_meta_invoice(pdf_bytes: bytes, source_file: str) -> List[Dict]:
                 "Description": description,
                 "Amount": clean_currency(amount_str),
             })
-def merge_common_rows(records: List[Dict]) -> List[Dict]:
-  """Merges rows with the same Invoice Number and Description by summing Amount.
 
-  Keeps IGST and Invoice Total on the first row of each Invoice Number so
-  summing columns in Excel does not double-count invoice-level tax or totals.
-  """
-  if not records:
-    return []
-
-  df = pd.DataFrame(records)
-
-  # Combine source files if the same invoice/description appears across multiple files
-  grouped = df.groupby(
-      ["Vendor Name", "Invoice Number", "Invoice Date", "Billing Period", "Description"],
-      as_index=False,
-      sort=False,
-  ).agg({
-      "Amount": "sum",
-      "IGST": "first",
-      "Invoice Total": "first",
-      "Source File": lambda s: ", ".join(sorted(set(s.dropna()))),
-  })
-
-  # Deduplicate invoice-level IGST and Invoice Total across rows of the same Invoice Number
-  seen_invoices = set()
-  for idx, row in grouped.iterrows():
-    inv_no = row["Invoice Number"]
-    if inv_no and inv_no in seen_invoices:
-      grouped.at[idx, "IGST"] = 0.0
-      grouped.at[idx, "Invoice Total"] = 0.0
-    elif inv_no:
-      seen_invoices.add(inv_no)
-
-  # Restore expected column order
-  ordered_cols = [
-      "Vendor Name",
-      "Invoice Number",
-      "Invoice Date",
-      "Billing Period",
-      "Description",
-      "Amount",
-      "IGST",
-      "Invoice Total",
-      "Source File",
-  ]
-  return grouped[ordered_cols].to_dict(orient="records")
     # Fallback regex if pdfplumber table detection misses lines
     if not line_items:
       fallback_pattern = re.findall(
@@ -189,9 +137,8 @@ def merge_common_rows(records: List[Dict]) -> List[Dict]:
             "Amount": clean_currency(amt),
         })
 
-    # Build final records (one row per line item)
     if line_items:
-      for idx, item in enumerate(line_items):
+      for item in line_items:
         rows_output.append({
             "Vendor Name": vendor_name,
             "Invoice Number": invoice_number,
@@ -199,14 +146,11 @@ def merge_common_rows(records: List[Dict]) -> List[Dict]:
             "Billing Period": billing_period,
             "Description": item["Description"],
             "Amount": item["Amount"],
-            # Invoice-level totals included on every row for flat-table filtering;
-            # change to (igst_amount if idx == 0 else 0.0) if you prefer once-per-invoice
             "IGST": igst_amount,
             "Invoice Total": invoice_total,
             "Source File": source_file,
         })
     else:
-      # Record header even if no line items were parsed
       rows_output.append({
           "Vendor Name": vendor_name,
           "Invoice Number": invoice_number,
@@ -222,14 +166,74 @@ def merge_common_rows(records: List[Dict]) -> List[Dict]:
   return rows_output
 
 
+def merge_same_invoice_rows(df: pd.DataFrame) -> pd.DataFrame:
+  """Merges rows sharing the same Invoice Number.
+
+  - Deduplicates identical Descriptions while preserving order and joining
+    distinct Descriptions with ' | '.
+  - Sums Amount across merged rows.
+  - Keeps IGST and Invoice Total once per unique Invoice Number.
+  """
+  if df.empty:
+    return df
+
+  merged_rows = []
+  # Group by Invoice Number (fallback to Source File if Invoice Number is empty)
+  group_keys = df["Invoice Number"].fillna("").replace("", pd.NA)
+
+  for _, group in df.groupby(group_keys, sort=False, dropna=False):
+    first = group.iloc[0]
+
+    # Deduplicate descriptions while preserving order
+    unique_descriptions = list(
+        dict.fromkeys(
+            d.strip() for d in group["Description"].dropna() if d.strip()
+        )
+    )
+    merged_description = (
+        " | ".join(unique_descriptions) if unique_descriptions else ""
+    )
+
+    # Deduplicate source files while preserving order
+    unique_sources = list(
+        dict.fromkeys(
+            s.strip() for s in group["Source File"].dropna() if s.strip()
+        )
+    )
+    merged_sources = ", ".join(unique_sources)
+
+    total_amount = round(float(group["Amount"].sum()), 2)
+    igst_val = (
+        round(float(first["IGST"]), 2) if pd.notna(first["IGST"]) else 0.0
+    )
+    inv_total_val = (
+        round(float(first["Invoice Total"]), 2)
+        if pd.notna(first["Invoice Total"])
+        else 0.0
+    )
+
+    merged_rows.append({
+        "Vendor Name": first["Vendor Name"],
+        "Invoice Number": first["Invoice Number"],
+        "Invoice Date": first["Invoice Date"],
+        "Billing Period": first["Billing Period"],
+        "Description": merged_description,
+        "Amount": total_amount,
+        "IGST": igst_val,
+        "Invoice Total": inv_total_val,
+        "Source File": merged_sources,
+    })
+
+  return pd.DataFrame(merged_rows)
+
+
 def generate_excel_bytes(df: pd.DataFrame) -> bytes:
   """Exports the DataFrame to a styled Excel file in memory."""
   output = io.BytesIO()
   with pd.ExcelWriter(output, engine="openpyxl") as writer:
-    df.to_excel(writer, index=False, sheet_name="Extracted Invoices")
-    ws = writer.sheets["Extracted Invoices"]
+    df.to_excel(writer, index=False, sheet_name="Merged Invoices")
+    ws = writer.sheets["Merged Invoices"]
 
-    # Style header row
     header_fill = openpyxl.styles.PatternFill(
         start_color="1F4E78", end_color="1F4E78", fill_type="solid"
     )
@@ -248,7 +252,6 @@ def generate_excel_bytes(df: pd.DataFrame) -> bytes:
       for row_idx in range(2, ws.max_row + 1):
         ws[f"{col_letter}{row_idx}"].number_format = "#,##0.00"
 
-    # Auto-fit column widths
     for col in ws.columns:
       max_len = 0
       col_letter = col[0].column_letter
@@ -256,7 +259,7 @@ def generate_excel_bytes(df: pd.DataFrame) -> bytes:
         val = str(cell.value or "")
         if len(val) > max_len:
           max_len = len(val)
-      ws.column_dimensions[col_letter].width = min(max_len + 4, 55)
+      ws.column_dimensions[col_letter].width = min(max_len + 4, 65)
 
     ws.freeze_panes = "A2"
 
@@ -298,28 +301,25 @@ if uploaded_files:
       progress_bar.progress((idx + 1) / len(all_pdfs))
 
     if extracted_records:
-      df = pd.DataFrame(extracted_records)
+      raw_df = pd.DataFrame(extracted_records)
+      merged_df = merge_same_invoice_rows(raw_df)
 
-      # Display Summary Metrics
       col1, col2, col3 = st.columns(3)
       col1.metric("PDFs Processed", len(all_pdfs))
-      col2.metric("Line Items Extracted", len(df))
-      unique_invoices = df.drop_duplicates(subset=["Invoice Number"])
+      col2.metric("Merged Invoice Rows", len(merged_df))
       col3.metric(
           "Total Billed Amount (INR)",
-          f"₹{unique_invoices['Invoice Total'].sum():,.2f}",
+          f"₹{merged_df['Invoice Total'].sum():,.2f}",
       )
 
-      # Preview Table
-      st.subheader("Extracted Data Preview")
-      st.dataframe(df, use_container_width=True)
+      st.subheader("Merged Invoice Data Preview")
+      st.dataframe(merged_df, use_container_width=True)
 
-      # Excel Download Button
-      excel_data = generate_excel_bytes(df)
+      excel_data = generate_excel_bytes(merged_df)
       st.download_button(
           label="Download Excel Report (.xlsx)",
           data=excel_data,
-          file_name="Meta_Invoices_Extracted.xlsx",
+          file_name="Meta_Invoices_Merged.xlsx",
           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
       )
 
